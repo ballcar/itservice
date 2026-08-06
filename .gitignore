@@ -1,0 +1,26 @@
+# ---------- ความลับ (ห้ามขึ้น git เด็ดขาด) ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+certs/
+
+# ---------- ของที่สร้างขึ้นเอง ----------
+node_modules/
+dist/
+dist-web/
+build/
+web/dist/
+# โฟลเดอร์ที่ node-windows สร้าง (ตัว .exe, log, และ .xml ที่มีชื่อเครื่อง/PATH ของเซิร์ฟเวอร์)
+daemon/
+server/backups/
+*.log
+
+# ---------- ระบบปฏิบัติการ / เครื่องมือ ----------
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.tmp

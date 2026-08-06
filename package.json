@@ -1,0 +1,23 @@
+{
+  "name": "syscheck",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ระบบบันทึกสถานะระบบไอที + แจ้งเตือน All-in-One",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev --workspace server",
+    "dev:web": "npm run dev --workspace web",
+    "db:push": "npm run db:push --workspace server",
+    "db:seed": "npm run db:seed --workspace server",
+    "build:web": "npm run build --workspace web",
+    "bump": "node scripts/bump-version.cjs",
+    "release": "npm run bump && npm run build:web",
+    "setup": "node scripts/setup-env.cjs",
+    "start": "npm run start --workspace server",
+    "service:install": "npm run build:web && npm run service:install --workspace server",
+    "service:uninstall": "npm run service:uninstall --workspace server"
+  }
+}

@@ -1,0 +1,588 @@
+// ระบบบันทึกสถานะระบบไอที + แจ้งเตือน All-in-One
+// เปลี่ยนไปใช้ฐานข้อมูลอื่นได้โดยแก้ provider + DATABASE_URL (ไม่ได้ใช้ชนิดข้อมูลเฉพาะของ PostgreSQL)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- ผู้ใช้ / สิทธิ์ ----------
+
+model User {
+  id           Int      @id @default(autoincrement())
+  username     String   @unique
+  passwordHash String
+  name         String
+  role         String   @default("staff") // 'admin' = เข้าได้ทุกเมนู, บทบาทอื่นเป็นแค่ป้ายชื่อ
+  permissions  String? // JSON array ของ key เมนู (null = ใช้ค่าเริ่มต้นตามบทบาท)
+  email        String?
+  phone        String?
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  incidents       Incident[]
+  checklistRuns   ChecklistRun[] @relation("runBy")
+  approvedRuns    ChecklistRun[] @relation("runApprover")
+  auditLogs       AuditLog[]
+  pmLogs          PmLog[]
+  ownedProjects   Project[]
+  acceptedTickets Ticket[]       @relation("ticketAcceptedBy")
+  ticketComments  TicketComment[]
+}
+
+model Setting {
+  key   String @id
+  value String
+}
+
+model AuditLog {
+  id       Int      @id @default(autoincrement())
+  userId   Int?
+  user     User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userName String // เก็บชื่อไว้ด้วย เผื่อผู้ใช้ถูกลบภายหลัง
+  action   String // 'login' | 'create' | 'update' | 'delete' | 'approve' | ...
+  entity   String // 'Device' | 'ChecklistRun' | ...
+  entityId String?
+  detail   String?
+  ip       String?
+  at       DateTime @default(now())
+
+  @@index([at])
+  @@index([entity, entityId])
+}
+
+// ---------- ข้อมูลหลัก (Master) ----------
+
+model DeviceGroup {
+  id      Int      @id @default(autoincrement())
+  name    String   @unique
+  color   String   @default("#3b82f6")
+  sort    Int      @default(0)
+  devices Device[]
+}
+
+model DeviceStatus {
+  id       Int      @id @default(autoincrement())
+  name     String   @unique // ปกติ / เสีย / กำลังดำเนินการซ่อม
+  color    String   @default("#22c55e")
+  isProblem Boolean @default(false) // true = นับเป็น "ระบบมีปัญหา" บนแดชบอร์ด
+  sort     Int      @default(0)
+  devices  Device[]
+}
+
+model Vendor {
+  id        Int          @id @default(autoincrement())
+  name      String       @unique
+  contact   String?
+  phone     String?
+  email     String?
+  note      String?
+  devices   Device[]
+  contracts MaContract[]
+}
+
+model Department {
+  id      Int      @id @default(autoincrement())
+  name    String   @unique
+  devices Device[]
+}
+
+// ---------- อุปกรณ์ + สัญญา MA ----------
+
+model Device {
+  id           Int           @id @default(autoincrement())
+  assetId      String        @unique // SER-002, NET-001, WIFI-002
+  name         String
+  model        String?
+  type         String? // Server / Storage / Firewall / CoreSwitch / Wifi / DVR
+  ip           String?
+  mac          String?
+  site         String? // Factory / DR-Site / Warehouse
+  location     String? // Data Center / Firewall Office
+  owner        String? // บัญชีผู้ครอบครอง เช่น root, admin
+  serial       String?
+  note         String?
+  showOnDash   Boolean       @default(true)
+  active       Boolean       @default(true)
+  groupId      Int?
+  group        DeviceGroup?  @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  statusId     Int?
+  status       DeviceStatus? @relation(fields: [statusId], references: [id], onDelete: SetNull)
+  vendorId     Int?
+  vendor       Vendor?       @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  departmentId Int?
+  department   Department?   @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  contracts MaContract[]
+  incidents Incident[]
+  pmPlans   PmPlan[]
+  results   ChecklistResult[]
+  tickets   Ticket[]
+  assets    Asset[]
+
+  @@index([type])
+  @@index([statusId])
+}
+
+// สัญญา MA / ประกัน — 1 อุปกรณ์มีได้หลายสัญญา (ต่ออายุ = เพิ่มรายการใหม่)
+model MaContract {
+  id        Int      @id @default(autoincrement())
+  deviceId  Int
+  device    Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  vendorId  Int?
+  vendor    Vendor?  @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  contractNo String?
+  startDate DateTime?
+  endDate   DateTime
+  cost      Float? // มูลค่าสัญญา
+  coverage  String? // ขอบเขต เช่น 8x5 NBD, 24x7
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@index([endDate])
+}
+
+// ---------- เช็คลิสต์ (รายวัน / รายเดือน / CCTV) ----------
+
+model ChecklistTemplate {
+  id     Int     @id @default(autoincrement())
+  name   String
+  period String // 'daily' | 'monthly' | 'cctv'
+  active Boolean @default(true)
+  sort   Int     @default(0)
+
+  items ChecklistItem[]
+  runs  ChecklistRun[]
+}
+
+model ChecklistItem {
+  id         Int               @id @default(autoincrement())
+  templateId Int
+  template   ChecklistTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  label      String
+  hint       String?
+  sort       Int               @default(0)
+  requireNoteOnFail Boolean    @default(true)
+
+  results ChecklistResult[]
+}
+
+// การบันทึกเช็คลิสต์ 1 รอบ (1 วัน / 1 เดือน)
+model ChecklistRun {
+  id           Int               @id @default(autoincrement())
+  templateId   Int
+  template     ChecklistTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  periodKey    String // '2026-08-03' สำหรับรายวัน, '2026-08' สำหรับรายเดือน
+  status       String            @default("draft") // draft | submitted | approved | rejected
+  userId       Int
+  user         User              @relation("runBy", fields: [userId], references: [id])
+  approvedById Int?
+  approvedBy   User?             @relation("runApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt   DateTime?
+  rejectReason String?
+  note         String?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  results ChecklistResult[]
+
+  @@unique([templateId, periodKey])
+  @@index([status])
+}
+
+model ChecklistResult {
+  id       Int           @id @default(autoincrement())
+  runId    Int
+  run      ChecklistRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  itemId   Int
+  item     ChecklistItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  deviceId Int?
+  device   Device?       @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  result   String        @default("na") // pass | fail | na
+  note     String?
+
+  @@unique([runId, itemId, deviceId])
+}
+
+// ---------- บันทึกเหตุการณ์ ----------
+
+model Incident {
+  id           Int       @id @default(autoincrement())
+  title        String
+  deviceId     Int?
+  device       Device?   @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  category     String // N.ปกติ / M.ผิดปกติ / R.รีสตาร์ท / F.ดิสก์เต็ม / B.Backup / C.ปิดระบบ
+  severity     String    @default("low") // low | medium | high | critical
+  status       String    @default("open") // open | investigating | resolved | closed
+  detail       String?
+  resolution   String?
+  reportedById Int?
+  reportedBy   User?     @relation(fields: [reportedById], references: [id], onDelete: SetNull)
+  occurredAt   DateTime  @default(now())
+  resolvedAt   DateTime?
+
+  @@index([occurredAt])
+  @@index([status])
+}
+
+// ---------- แผนซ่อมบำรุง (PM) ----------
+
+model PmPlan {
+  id        Int       @id @default(autoincrement())
+  title     String
+  deviceId  Int?
+  device    Device?   @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  frequency String // monthly | quarterly | halfyear | yearly
+  nextDue   DateTime
+  lastDone  DateTime?
+  assignee  String?
+  checklist String? // ขั้นตอน (บรรทัดละข้อ)
+  active    Boolean   @default(true)
+
+  logs PmLog[]
+
+  @@index([nextDue])
+}
+
+model PmLog {
+  id     Int      @id @default(autoincrement())
+  planId Int
+  plan   PmPlan   @relation(fields: [planId], references: [id], onDelete: Cascade)
+  doneAt DateTime @default(now())
+  userId Int?
+  user   User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  note   String?
+}
+
+// ---------- KPI ----------
+
+model KpiMetric {
+  id        Int     @id @default(autoincrement())
+  name      String
+  unit      String? // % , ครั้ง , ชั่วโมง
+  target    Float
+  direction String  @default("gte") // gte = ยิ่งมากยิ่งดี, lte = ยิ่งน้อยยิ่งดี
+  period    String  @default("monthly")
+  active    Boolean @default(true)
+  sort      Int     @default(0)
+
+  entries KpiEntry[]
+}
+
+model KpiEntry {
+  id        Int       @id @default(autoincrement())
+  metricId  Int
+  metric    KpiMetric @relation(fields: [metricId], references: [id], onDelete: Cascade)
+  periodKey String // '2026-08'
+  value     Float
+  note      String?
+  updatedAt DateTime  @updatedAt
+
+  @@unique([metricId, periodKey])
+}
+
+// ---------- โปรเจกต์ ----------
+
+model Project {
+  id        Int       @id @default(autoincrement())
+  name      String
+  detail    String?
+  status    String    @default("planning") // planning | running | hold | done | cancelled
+  progress  Int       @default(0) // 0-100
+  startDate DateTime?
+  dueDate   DateTime?
+  budget    Float?
+  ownerId   Int?
+  owner     User?     @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  createdAt DateTime  @default(now())
+
+  tasks ProjectTask[]
+
+  @@index([dueDate])
+}
+
+model ProjectTask {
+  id        Int       @id @default(autoincrement())
+  projectId Int
+  project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  title     String
+  done      Boolean   @default(false)
+  dueDate   DateTime?
+  assignee  String?
+  sort      Int       @default(0)
+}
+
+// ---------- ระบบแจ้งเตือน ----------
+
+// ช่องทางส่ง — config เก็บเป็น JSON ต่างกันตามชนิด
+// telegram: { botToken, chatId }
+// discord:  { webhookUrl }
+// email:    { host, port, secure, user, pass, from, to }
+// line:     { accessToken, to }      (LINE Messaging API — LINE Notify ปิดบริการแล้ว)
+// webhook:  { url, method, headers }
+model NotifyChannel {
+  id        Int      @id @default(autoincrement())
+  name      String
+  type      String // telegram | discord | email | line | webhook
+  config    String // JSON
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  logs NotifyLog[]
+}
+
+// กฎแจ้งเตือน — ผูก event เข้ากับช่องทาง + เงื่อนไข
+model NotifyRule {
+  id         Int      @id @default(autoincrement())
+  name       String
+  event      String // ดู EVENTS ใน src/notify/events.ts
+  enabled    Boolean  @default(true)
+  channelIds String   @default("[]") // JSON array ของ NotifyChannel.id
+  leadDays   String   @default("[]") // JSON array เช่น [90,60,30,7] สำหรับเตือนล่วงหน้า
+  minSeverity String? // สำหรับ incident: low | medium | high | critical
+  template   String? // ข้อความกำหนดเอง ใช้ตัวแปร {{name}} {{days}} ...
+  quietStart String? // 'HH:MM' ช่วงเวลาห้ามรบกวน
+  quietEnd   String?
+  createdAt  DateTime @default(now())
+
+  logs NotifyLog[]
+}
+
+// เตือนความจำ / นัดหมายลูกค้า — ตั้งเวลาเองได้
+model Reminder {
+  id         Int       @id @default(autoincrement())
+  title      String
+  detail     String?
+  remindAt   DateTime
+  leadMin    Int       @default(0) // เตือนล่วงหน้ากี่นาที
+  channelIds String    @default("[]")
+  repeat     String? // daily | weekly | monthly (null = ครั้งเดียว)
+  done       Boolean   @default(false)
+  sentAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([remindAt, done])
+}
+
+model NotifyLog {
+  id        Int            @id @default(autoincrement())
+  ruleId    Int?
+  rule      NotifyRule?    @relation(fields: [ruleId], references: [id], onDelete: SetNull)
+  channelId Int?
+  channel   NotifyChannel? @relation(fields: [channelId], references: [id], onDelete: SetNull)
+  event     String
+  title     String
+  body      String
+  status    String // sent | failed | skipped
+  error     String?
+  dedupeKey String? // กันส่งซ้ำเรื่องเดิมในรอบเดิม
+  sentAt    DateTime       @default(now())
+
+  @@index([sentAt])
+  @@index([dedupeKey])
+}
+
+// ---------- ระบบแจ้งซ่อม (Helpdesk) ----------
+
+// ทะเบียนเครื่อง -> ชื่อพนักงาน (ใช้ "รู้จัก" ผู้แจ้งจากไอพี โดยไม่ต้องล็อกอิน)
+// ⚠️ นี่คือการระบุตัวตนแบบสะดวก ไม่ใช่การยืนยันตัวตน — ใช้เฉพาะหน้าแจ้งซ่อมเท่านั้น
+model IpUser {
+  id         Int      @id @default(autoincrement())
+  ip         String   @unique
+  name       String
+  nickname   String?
+  account    String? // ชื่อบัญชีพนักงาน เช่น somchai.ka
+  email      String?
+  department String?
+  phone      String?
+  location   String? // ตำแหน่งที่ตั้งเครื่อง
+  note       String?
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  tickets         Ticket[]
+  viaTickets      Ticket[]          @relation("ticketVia")
+  assets          Asset[]
+  phoneLines      PhoneLine[]       @relation("phoneHolder")
+  phoneAssignments PhoneAssignment[] @relation("phoneAssignee")
+}
+
+// รายการปัญหาให้เลือกตอนแจ้ง
+model TicketCategory {
+  id     Int     @id @default(autoincrement())
+  name   String  @unique
+  sort   Int     @default(0)
+  active Boolean @default(true)
+
+  tickets Ticket[]
+}
+
+model Ticket {
+  id       Int    @id @default(autoincrement())
+  ticketNo String @unique // IT-25680001
+
+  // ข้อมูลผู้แจ้ง — เก็บสำเนาไว้ในตั๋วด้วย เผื่อทะเบียนไอพีถูกแก้ภายหลัง
+  reporterIp      String
+  reporterName    String
+  reporterAccount String?
+  reporterDept    String?
+  reporterPhone   String?
+  ipUserId        Int?
+  ipUser          IpUser? @relation(fields: [ipUserId], references: [id], onDelete: SetNull)
+
+  // เมื่อผู้แจ้งไปยืมเครื่องคนอื่นแจ้ง (เครื่องตัวเองเสีย) — เก็บเจ้าของเครื่องที่ใช้แจ้งไว้ด้วย
+  // null = แจ้งจากเครื่องตัวเอง
+  viaIpUserId Int?
+  viaIpUser   IpUser? @relation("ticketVia", fields: [viaIpUserId], references: [id], onDelete: SetNull)
+  viaName     String?
+
+  categoryId Int?
+  category   TicketCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  detail     String
+  priority   String          @default("normal") // low | normal | high | urgent
+  status     String          @default("open") // open | accepted | done | cancelled
+
+  // อุปกรณ์ที่เกี่ยวข้อง (ผูกกับทะเบียนทรัพย์สินได้)
+  deviceId Int?
+  device   Device? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  acceptedById Int?
+  acceptedBy   User?     @relation("ticketAcceptedBy", fields: [acceptedById], references: [id], onDelete: SetNull)
+  acceptedAt   DateTime?
+  resolution   String?
+  doneAt       DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  comments TicketComment[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([reporterIp])
+}
+
+model TicketComment {
+  id       Int      @id @default(autoincrement())
+  ticketId Int
+  ticket   Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  userId   Int?
+  user     User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  authorName String // เก็บชื่อไว้ด้วย (ผู้แจ้งที่ไม่ได้ล็อกอินก็คอมเมนต์ได้)
+  body     String
+  createdAt DateTime @default(now())
+}
+
+// ---------- ทะเบียนทรัพย์สิน (Asset Register) ----------
+// นำเข้าจากไฟล์ Excel ที่ฝ่ายบัญชีส่งมา (1 ไฟล์ = 1 พนักงาน)
+// เจ้าของผูกกับ IpUser เพื่อให้ "ชื่อตรงกับผู้แจ้งซ่อม" เป็นคนเดียวกัน
+model Asset {
+  id        Int    @id @default(autoincrement())
+  assetCode String @unique // รหัสทรัพย์สิน เช่น O-CS-COM-0107, CSS-H-15-OF-035-0001
+  acCode    String? // A/C CODE (รหัสบัญชี) เช่น 14-01-03-01
+  name      String // ชื่อทรัพย์สิน
+
+  purchaseDate DateTime?
+  price        Float?
+  note         String?
+
+  // เจ้าของ — ผูกกับทะเบียนไอพี/พนักงาน (ชื่อเดียวกับที่ใช้แจ้งซ่อม)
+  ownerIpUserId Int?
+  ownerIpUser   IpUser? @relation(fields: [ownerIpUserId], references: [id], onDelete: SetNull)
+  ownerName     String? // สำเนาชื่อจากไฟล์ เผื่อยังจับคู่ไม่ได้
+
+  department String? // ฝ่าย เช่น ITD-H
+  site       String? // ที่ตั้ง / สำนักงาน เช่น HO, EAST
+  location   String? // ห้อง/จุดติดตั้ง
+
+  brand  String?
+  model  String?
+  serial String?
+
+  category String? // คอมพิวเตอร์ / เครือข่าย / โทรศัพท์ / เฟอร์นิเจอร์ ...
+  status   String  @default("active") // active | spare | repair | disposed
+
+  // ผูกกับอุปกรณ์ไอทีในทะเบียนระบบ (ถ้าเป็นเซิร์ฟเวอร์/สวิตช์)
+  deviceId Int?
+  device   Device? @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  importBatch String? // รอบที่นำเข้า (ไว้ย้อนดู/ลบทั้งรอบ)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([ownerIpUserId])
+  @@index([department])
+  @@index([category])
+  @@index([purchaseDate])
+}
+
+// ---------- ทะเบียนเบอร์โทรศัพท์ / ซิม ----------
+// แก้ปัญหาไฟล์ Excel เดิม: สถานะซ่อนในข้อความ, ค่ารายเดือนฝังในคำอธิบาย, ชื่อคนเก่าเป็นข้อความยาว
+model PhoneLine {
+  id     Int    @id @default(autoincrement())
+  number String @unique // เก็บเฉพาะตัวเลข 0953690996 (แสดงผลค่อยจัดรูปแบบ)
+
+  carrier     String? // TRUE-H / AIS / DTAC / LINE MOBILE
+  packageName String? // ชื่อโปรโมชั่น
+  monthlyFee  Float? // ค่ารายเดือน (แยกออกจากข้อความ -> รวมยอดได้)
+  deviceType  String  @default("mobile") // mobile | pocketwifi | tablet | router | other
+
+  // ผู้ถือครองปัจจุบัน — ผูกกับทะเบียนผู้ใช้เดียวกับระบบแจ้งซ่อม
+  holderIpUserId Int?
+  holderIpUser   IpUser? @relation("phoneHolder", fields: [holderIpUserId], references: [id], onDelete: SetNull)
+  holderName     String? // สำเนาชื่อ เผื่อยังจับคู่ไม่ได้
+  nickname       String?
+
+  department String? // AMD / BID / FID / SLD-H ...
+  site       String? // HO / Head Office / Eastern Office
+
+  // active = ใช้งาน | suspended = ระงับชั่วคราว | personal = โอนเป็นเบอร์ส่วนตัว | cancelled = ยกเลิก
+  status          String    @default("active")
+  activatedDate   DateTime? // วันเปิดใช้เบอร์
+  suspendedDate   DateTime? // วันที่ระงับ
+  transferredDate DateTime? // วันที่โอนเป็นเบอร์ส่วนตัว
+  cancelledDate   DateTime? // วันที่ยกเลิก
+
+  // รอบโปรโมชั่น — ใช้แจ้งเตือนล่วงหน้าก่อนโปรหมด
+  promoStartDate DateTime?
+  promoEndDate   DateTime?
+
+  simSerial String?
+  note      String?
+  detail    String? // ข้อความโปรโมชั่นเต็มจากไฟล์เดิม (เก็บไว้อ้างอิง)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  assignments PhoneAssignment[]
+
+  @@index([status])
+  @@index([department])
+  @@index([holderIpUserId])
+  @@index([promoEndDate])
+}
+
+// ประวัติการถือครองเบอร์ (แทนคอลัมน์ "ชื่อผู้ใช้ คนเก่า" ที่เป็นข้อความยาว)
+model PhoneAssignment {
+  id     Int       @id @default(autoincrement())
+  lineId Int
+  line   PhoneLine @relation(fields: [lineId], references: [id], onDelete: Cascade)
+
+  ipUserId Int?
+  ipUser   IpUser? @relation("phoneAssignee", fields: [ipUserId], references: [id], onDelete: SetNull)
+  name     String // ชื่อผู้ถือครอง ณ ตอนนั้น
+  nickname String?
+
+  fromDate DateTime  @default(now())
+  toDate   DateTime? // null = ยังถืออยู่
+  note     String?
+
+  @@index([lineId])
+}
